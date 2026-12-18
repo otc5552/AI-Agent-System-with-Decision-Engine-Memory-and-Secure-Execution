@@ -1,4 +1,5 @@
 import os
+import shlex
 import subprocess
 import base64
 import json
@@ -383,26 +384,99 @@ def edit_image(input_path: str, operations: list, output_path: str = None) -> st
         return f"❌ Image editing failed: {e}"
 
 
+# Programs a command may run. Anything else is refused.
+ALLOWED_COMMANDS = {
+    "python", "python3", "py", "pytest",
+    "git", "node", "npm",
+    "dir", "ls", "cat", "type", "echo",
+    "where", "which", "whoami",
+}
+
+# Characters that only mean something to a shell. Since nothing here goes
+# through a shell, they would either do nothing or hide a second command.
+BLOCKED_TOKENS = ("&&", "||", "|", ";", ">", "<", "`", "$(", "${", "\n", "\r")
+
+_confirm_hook = None
+
+
+def set_confirm_hook(fn):
+    """Register the function that asks the user to approve a command.
+
+    It receives the argument list and returns True when the user approved.
+    Without a hook, run_command refuses to run anything.
+    """
+    global _confirm_hook
+    _confirm_hook = fn
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  TERMINAL COMMAND
 # ══════════════════════════════════════════════════════════════════════════════
-def run_command(command: str, shell: str = "cmd") -> str:
+def run_command(command: str, shell: str = "cmd", confirm=None) -> str:
+    """Run one command, without a shell, after an allowlist and a confirmation.
+
+    A model writes this string, so it is treated as untrusted input:
+    the command is split into an argument list (no shell=True, no pipes,
+    no chaining), the program must be on ALLOWED_COMMANDS, and the call
+    needs an explicit approval from `confirm` or the registered hook.
+
+    `shell` is accepted for compatibility with existing callers and ignored.
+    """
+    if not isinstance(command, str) or not command.strip():
+        return "❌ No command given."
+
+    for token in BLOCKED_TOKENS:
+        if token in command:
+            return (f"❌ Refused: the command contains {token!r}. "
+                    "Shell operators are not allowed; run one plain command instead.")
+
     try:
-        if shell == "powershell":
-            result = subprocess.run(
-                ["powershell", "-Command", command],
-                capture_output=True, text=True, timeout=30
-            )
-        else:
-            result = subprocess.run(
-                command, shell=True, capture_output=True, text=True, timeout=30
-            )
-        output = result.stdout.strip() or result.stderr.strip()
-        return f"✅ Command output:\n{output[:3000]}" if output else "✅ Command executed (no output)"
+        argv = shlex.split(command, posix=(os.name != "nt"))
+    except ValueError as e:
+        return f"❌ Refused: could not parse the command ({e})."
+
+    if not argv:
+        return "❌ No command given."
+
+    program = os.path.basename(argv[0]).lower()
+    if program.endswith(".exe"):
+        program = program[:-4]
+    if program not in ALLOWED_COMMANDS:
+        return (f"❌ Refused: {argv[0]!r} is not on the allowlist.\n"
+                f"Allowed: {', '.join(sorted(ALLOWED_COMMANDS))}")
+
+    approver = confirm or _confirm_hook
+    if approver is None:
+        return ("❌ Refused: running a command needs your approval, and no "
+                "confirmation handler is registered. Call set_confirm_hook() "
+                "with a function that asks the user, or pass confirm=... here.")
+
+    try:
+        approved = bool(approver(argv))
+    except Exception as e:
+        return f"❌ Refused: the confirmation handler failed ({e})."
+    if not approved:
+        return "⏹️ Cancelled: the command was not approved."
+
+    try:
+        result = subprocess.run(
+            argv,
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        output = (result.stdout or "").strip() or (result.stderr or "").strip()
+        if output:
+            return f"✅ Command output:\n{output[:3000]}"
+        return "✅ Command executed (no output)"
     except subprocess.TimeoutExpired:
         return "⚠️ Command timed out after 30 seconds"
+    except FileNotFoundError:
+        return f"❌ Command not found: {argv[0]}"
     except Exception as e:
         return f"❌ Command failed: {e}"
+
 
 
 # ══════════════════════════════════════════════════════════════════════════════
